@@ -122,45 +122,54 @@ def compress_video_cv2(
     written_frames = 0
     start_time = time.time()
     last_log_time = start_time
+    success = False
     
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        frame_idx += 1
-        
-        # Skip frames if needed (for high FPS sources)
-        if frame_idx % frame_skip != 0:
-            continue
-        
-        # Resize frame
-        resized = cv2.resize(frame, (new_width, new_height), interpolation=cv2.INTER_LANCZOS4)
-        out.write(resized)
-        written_frames += 1
-        
-        # Progress callback and logging
-        if progress_callback:
-            progress_callback(frame_idx, total_frames)
-        
-        # Log progress every 5 seconds
-        current_time = time.time()
-        if current_time - last_log_time >= 5:
-            elapsed = current_time - start_time
-            fps_processing = frame_idx / elapsed if elapsed > 0 else 0
-            progress_pct = (frame_idx / total_frames * 100) if total_frames > 0 else 0
-            eta = (total_frames - frame_idx) / fps_processing if fps_processing > 0 else 0
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
             
-            logger.info(f"[CV2] Progress: {frame_idx}/{total_frames} ({progress_pct:.1f}%) | "
-                       f"Speed: {fps_processing:.1f} fps | ETA: {eta/60:.1f} min")
-            last_log_time = current_time
-    
-    cap.release()
-    out.release()
+            frame_idx += 1
+            
+            # Skip frames if needed (for high FPS sources)
+            if frame_idx % frame_skip != 0:
+                continue
+            
+            # Resize frame
+            resized = cv2.resize(frame, (new_width, new_height), interpolation=cv2.INTER_LANCZOS4)
+            out.write(resized)
+            written_frames += 1
+            
+            # Progress callback and logging
+            if progress_callback:
+                progress_callback(frame_idx, total_frames)
+            
+            # Log progress every 5 seconds
+            current_time = time.time()
+            if current_time - last_log_time >= 5:
+                elapsed = current_time - start_time
+                fps_processing = frame_idx / elapsed if elapsed > 0 else 0
+                progress_pct = (frame_idx / total_frames * 100) if total_frames > 0 else 0
+                eta = (total_frames - frame_idx) / fps_processing if fps_processing > 0 else 0
+                
+                logger.info(f"[CV2] Progress: {frame_idx}/{total_frames} ({progress_pct:.1f}%) | "
+                           f"Speed: {fps_processing:.1f} fps | ETA: {eta/60:.1f} min")
+                last_log_time = current_time
+        
+        success = True
+        
+    except Exception as e:
+        logger.error(f"[CV2] Error during processing: {e}")
+        success = False
+    finally:
+        # Always release resources
+        cap.release()
+        out.release()
     
     total_time = time.time() - start_time
     logger.info(f"[CV2] Processed {written_frames} frames in {total_time:.1f}s ({written_frames/total_time:.1f} fps)")
-    return True
+    return success
 
 
 def mux_video_audio_ffmpeg(
@@ -200,7 +209,8 @@ def mux_video_audio_ffmpeg(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            encoding='utf-8',
+            errors='replace',
             bufsize=1,
             universal_newlines=True
         )
@@ -212,7 +222,7 @@ def mux_video_audio_ffmpeg(
             if line:
                 last_line = line
                 # Only log important lines (speed, time, errors)
-                if any(x in line for x in ['speed=', 'time=', 'Error', 'error']):
+                if any(x in line for x in ['speed=', 'time=', 'size=', 'Error', 'error']):
                     logger.info(f"[FFmpeg] {line}")
         
         process.wait()
@@ -226,7 +236,6 @@ def mux_video_audio_ffmpeg(
             
     except subprocess.CalledProcessError as e:
         logger.error(f"[FFmpeg] Error during mux: {e}")
-        logger.error(f"[FFmpeg] stderr: {e.stderr}")
         return False
     except Exception as e:
         logger.error(f"[FFmpeg] Unexpected error: {e}")
@@ -287,10 +296,19 @@ def convert_video(
         logger.error(f"Conversion error: {e}")
         return False
     finally:
-        # Cleanup temp file
+        # Cleanup temp file with retry for Windows file locks
         if temp_video.exists():
-            temp_video.unlink()
-            logger.info(f"Cleaned up temp file: {temp_video.name}")
+            import time
+            for _ in range(5):  # 5 retries
+                try:
+                    temp_video.unlink()
+                    logger.info(f"Cleaned up temp file: {temp_video.name}")
+                    break
+                except PermissionError:
+                    time.sleep(0.5)  # Wait for file to be released
+                except Exception as e:
+                    logger.warning(f"Could not delete temp file: {e}")
+                    break
 
 
 def scan_input_folder() -> list[Path]:
