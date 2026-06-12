@@ -100,8 +100,8 @@ def compress_video_cv2(
     # Target output is 30fps anyway
     frame_skip = 1
     if src_fps > TARGET_FPS:
-        frame_skip = int(src_fps / TARGET_FPS)
-        logger.info(f"[CV2] Source FPS ({src_fps:.1f}) > target ({TARGET_FPS}), skipping every {frame_skip} frames")
+        frame_skip = max(1, round(src_fps / TARGET_FPS))
+        logger.info(f"[CV2] Source FPS ({src_fps:.1f}) > target ({TARGET_FPS}), frame skip = {frame_skip}")
     
     target_fps = TARGET_FPS  # Always output at target FPS
     
@@ -242,13 +242,12 @@ def mux_video_audio_ffmpeg(
         return False
 
 
-def convert_video(
+def convert_video_ffmpeg_only(
     input_path: Path,
-    output_path: Optional[Path] = None,
-    progress_callback: Optional[Callable[[int, int], None]] = None
+    output_path: Optional[Path] = None
 ) -> bool:
     """
-    Convert a single video file using CV2 + FFmpeg pipeline.
+    Convert video using FFmpeg only (fast, reliable audio sync).
     Returns True on success.
     """
     if not check_ffmpeg():
@@ -258,9 +257,95 @@ def convert_video(
         logger.error(f"Input file not found: {input_path}")
         return False
     
+    if output_path is None:
+        output_path = OUTPUT_DIR / f"{input_path.stem}.mp4"
+    
+    logger.info(f"=== Starting FFmpeg-only conversion: {input_path.name} ===")
+    
+    # FFmpeg command for direct conversion
+    cmd = [
+        'ffmpeg',
+        '-y',
+        '-i', str(input_path),
+        '-vf', f'scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease',
+        '-r', str(TARGET_FPS),
+        '-c:v', VIDEO_CODEC,
+        '-b:v', VIDEO_BITRATE,
+        '-preset', FFMPEG_PRESET,
+        '-crf', str(FFMPEG_CRF),
+        '-c:a', AUDIO_CODEC,
+        '-b:a', AUDIO_BITRATE,
+        '-movflags', '+faststart',
+        str(output_path)
+    ]
+    
+    logger.info(f"[FFmpeg] Command: ffmpeg -i {input_path.name} -vf scale=...")
+    
+    try:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding='utf-8',
+            errors='replace',
+            bufsize=1,
+            universal_newlines=True
+        )
+        
+        for line in process.stdout:
+            line = line.strip()
+            if line and any(x in line for x in ['frame=', 'time=', 'size=', 'speed=']):
+                logger.info(f"[FFmpeg] {line}")
+        
+        process.wait()
+        
+        if process.returncode != 0:
+            logger.error(f"[FFmpeg] Failed with code {process.returncode}")
+            return False
+        
+        # Get file sizes
+        orig_size = input_path.stat().st_size / (1024 * 1024)
+        new_size = output_path.stat().st_size / (1024 * 1024)
+        reduction = (1 - new_size / orig_size) * 100 if orig_size > 0 else 0
+        
+        logger.info(f"=== Conversion complete ===")
+        logger.info(f"Original: {orig_size:.1f} MB")
+        logger.info(f"Compressed: {new_size:.1f} MB")
+        logger.info(f"Reduction: {reduction:.1f}%")
+        
+        return True
+        
+    except Exception as e:
+        logger.error(f"[FFmpeg] Error: {e}")
+        return False
+
+
+def convert_video(
+    input_path: Path,
+    output_path: Optional[Path] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+    use_ffmpeg_only: bool = True
+) -> bool:
+    """
+    Convert a single video file.
+    By default uses FFmpeg-only for reliable audio sync.
+    Set use_ffmpeg_only=False for CV2+FFmpeg pipeline (slower, frame-by-frame control).
+    Returns True on success.
+    """
+    if not check_ffmpeg():
+        return False
+    
+    # Use FFmpeg-only for reliable audio synchronization
+    if use_ffmpeg_only:
+        return convert_video_ffmpeg_only(input_path, output_path)
+    
+    if not input_path.exists():
+        logger.error(f"Input file not found: {input_path}")
+        return False
+    
     # Generate output filename if not provided
     if output_path is None:
-        output_path = OUTPUT_DIR / f"{input_path.stem}_compressed.mp4"
+        output_path = OUTPUT_DIR / f"{input_path.stem}.mp4"
     
     # Create temp file path
     temp_video = TEMP_DIR / f"temp_{input_path.stem}.mp4"
