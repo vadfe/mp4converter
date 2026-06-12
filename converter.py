@@ -1,0 +1,249 @@
+"""Video converter using CV2 + FFmpeg pipeline."""
+
+import cv2
+import os
+import subprocess
+import shutil
+from pathlib import Path
+from typing import Optional, Callable
+import logging
+
+from config import (
+    TEMP_DIR, OUTPUT_DIR,
+    TARGET_WIDTH, TARGET_HEIGHT, TARGET_FPS,
+    VIDEO_CODEC, VIDEO_BITRATE,
+    AUDIO_CODEC, AUDIO_BITRATE,
+    FFMPEG_PRESET, FFMPEG_CRF
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+def check_ffmpeg() -> bool:
+    """Check if FFmpeg is installed and available."""
+    try:
+        result = subprocess.run(
+            ['ffmpeg', '-version'],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        version_line = result.stdout.split('\n')[0]
+        logger.info(f"FFmpeg found: {version_line}")
+        return True
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        logger.error("FFmpeg not found! Please install FFmpeg and add to PATH.")
+        return False
+
+
+def get_video_info(video_path: Path) -> dict:
+    """Get video information using CV2."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise ValueError(f"Cannot open video: {video_path}")
+    
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    duration = frame_count / fps if fps > 0 else 0
+    
+    cap.release()
+    
+    return {
+        'fps': fps,
+        'frame_count': frame_count,
+        'width': width,
+        'height': height,
+        'duration': duration
+    }
+
+
+def compress_video_cv2(
+    input_path: Path,
+    output_path: Path,
+    progress_callback: Optional[Callable[[int, int], None]] = None
+) -> bool:
+    """
+    Compress video using CV2 (video only, no audio).
+    Returns True on success.
+    """
+    logger.info(f"[CV2] Starting video compression: {input_path.name}")
+    
+    cap = cv2.VideoCapture(str(input_path))
+    if not cap.isOpened():
+        logger.error(f"[CV2] Cannot open video: {input_path}")
+        return False
+    
+    # Get source properties
+    src_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    src_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    src_fps = cap.get(cv2.CAP_PROP_FPS)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    
+    # Calculate target dimensions (maintain aspect ratio)
+    aspect = src_width / src_height
+    if aspect > (TARGET_WIDTH / TARGET_HEIGHT):
+        new_width = TARGET_WIDTH
+        new_height = int(TARGET_WIDTH / aspect)
+    else:
+        new_height = TARGET_HEIGHT
+        new_width = int(TARGET_HEIGHT * aspect)
+    
+    # Ensure dimensions are even (required for H.264)
+    new_width = new_width if new_width % 2 == 0 else new_width - 1
+    new_height = new_height if new_height % 2 == 0 else new_height - 1
+    
+    target_fps = min(src_fps, TARGET_FPS) if src_fps > 0 else TARGET_FPS
+    
+    logger.info(f"[CV2] Source: {src_width}x{src_height} @ {src_fps:.2f}fps, {total_frames} frames")
+    logger.info(f"[CV2] Target: {new_width}x{new_height} @ {target_fps:.2f}fps")
+    
+    # Setup video writer with H.264 codec
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter(str(output_path), fourcc, target_fps, (new_width, new_height))
+    
+    if not out.isOpened():
+        logger.error(f"[CV2] Cannot create output video writer")
+        cap.release()
+        return False
+    
+    # Process frames
+    frame_idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        # Resize frame
+        resized = cv2.resize(frame, (new_width, new_height), interpolation=cv2.INTER_LANCZOS4)
+        out.write(resized)
+        
+        frame_idx += 1
+        if progress_callback and frame_idx % 30 == 0:
+            progress_callback(frame_idx, total_frames)
+    
+    cap.release()
+    out.release()
+    
+    logger.info(f"[CV2] Processed {frame_idx} frames")
+    return True
+
+
+def mux_video_audio_ffmpeg(
+    compressed_video: Path,
+    original_video: Path,
+    output_path: Path
+) -> bool:
+    """
+    Mux compressed video with original audio using FFmpeg.
+    Returns True on success.
+    """
+    logger.info(f"[FFmpeg] Starting mux: video + audio → {output_path.name}")
+    
+    # Build FFmpeg command
+    cmd = [
+        'ffmpeg',
+        '-y',  # Overwrite output
+        '-i', str(compressed_video),  # Compressed video input
+        '-i', str(original_video),   # Original for audio
+        '-c:v', VIDEO_CODEC,
+        '-b:v', VIDEO_BITRATE,
+        '-preset', FFMPEG_PRESET,
+        '-crf', str(FFMPEG_CRF),
+        '-c:a', AUDIO_CODEC,
+        '-b:a', AUDIO_BITRATE,
+        '-map', '0:v:0',  # Video from compressed
+        '-map', '1:a:0?', # Audio from original (optional)
+        '-shortest',      # Match shortest input
+        str(output_path)
+    ]
+    
+    logger.info(f"[FFmpeg] Command: {' '.join(cmd)}")
+    
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        logger.info(f"[FFmpeg] Mux completed successfully")
+        return True
+    except subprocess.CalledProcessError as e:
+        logger.error(f"[FFmpeg] Error during mux: {e}")
+        logger.error(f"[FFmpeg] stderr: {e.stderr}")
+        return False
+
+
+def convert_video(
+    input_path: Path,
+    output_path: Optional[Path] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None
+) -> bool:
+    """
+    Convert a single video file using CV2 + FFmpeg pipeline.
+    Returns True on success.
+    """
+    if not check_ffmpeg():
+        return False
+    
+    if not input_path.exists():
+        logger.error(f"Input file not found: {input_path}")
+        return False
+    
+    # Generate output filename if not provided
+    if output_path is None:
+        output_path = OUTPUT_DIR / f"{input_path.stem}_compressed.mp4"
+    
+    # Create temp file path
+    temp_video = TEMP_DIR / f"temp_{input_path.stem}.mp4"
+    
+    try:
+        # Step 1: Compress video with CV2 (no audio)
+        logger.info(f"=== Starting conversion: {input_path.name} ===")
+        
+        success = compress_video_cv2(input_path, temp_video, progress_callback)
+        if not success:
+            logger.error("Video compression failed")
+            return False
+        
+        # Step 2: Mux with audio using FFmpeg
+        success = mux_video_audio_ffmpeg(temp_video, input_path, output_path)
+        if not success:
+            logger.error("Audio muxing failed")
+            return False
+        
+        # Get file sizes for comparison
+        orig_size = input_path.stat().st_size / (1024 * 1024)
+        new_size = output_path.stat().st_size / (1024 * 1024)
+        reduction = (1 - new_size / orig_size) * 100 if orig_size > 0 else 0
+        
+        logger.info(f"=== Conversion complete ===")
+        logger.info(f"Original: {orig_size:.1f} MB")
+        logger.info(f"Compressed: {new_size:.1f} MB")
+        logger.info(f"Reduction: {reduction:.1f}%")
+        
+        return True
+        
+    except Exception as e:
+        logger.error(f"Conversion error: {e}")
+        return False
+    finally:
+        # Cleanup temp file
+        if temp_video.exists():
+            temp_video.unlink()
+            logger.info(f"Cleaned up temp file: {temp_video.name}")
+
+
+def scan_input_folder() -> list[Path]:
+    """Scan input folder for video files."""
+    from config import VIDEO_EXTENSIONS, INPUT_DIR
+    
+    videos = []
+    for ext in VIDEO_EXTENSIONS:
+        videos.extend(INPUT_DIR.glob(f"*{ext}"))
+        videos.extend(INPUT_DIR.glob(f"*{ext.upper()}"))
+    
+    return sorted(videos)
